@@ -21,6 +21,13 @@ import java.net.URL
  */
 object HttpProbe {
 
+    // Match the Remote connection login page even with token login and pairing
+    // disabled. Both identifiers are present in its shared document and script.
+    internal const val BOOT_MARKER = "__DSH_BOOT__"
+    internal const val LEGACY_AUTH_NOTICE = "dsh web authentication required"
+    internal const val AUTH_QR_NOTICE = "qr-notice"
+    internal const val AUTH_PAIRING_ELEMENT = "dsh-device-pairing"
+
     data class Result(val up: Boolean, val isDsh: Boolean, val needsAuth: Boolean = false)
 
     fun probe(url: String, timeoutMs: Int = 4000): Result = probe(url, timeoutMs, hops = 3, cookie = null)
@@ -44,11 +51,12 @@ object HttpProbe {
             }
             val stream = if (status >= 400) connection.errorStream else connection.inputStream
             val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            val needsAuth = status == 401 && (body.contains(LEGACY_AUTH_NOTICE) ||
+                (body.contains(AUTH_QR_NOTICE) && body.contains(AUTH_PAIRING_ELEMENT)))
             Result(
                 up = true,
-                isDsh = body.contains("__DSH_BOOT__") ||
-                    (status == 401 && body.contains("dsh web authentication required")),
-                needsAuth = status == 401 && body.contains("dsh web authentication required"),
+                isDsh = body.contains(BOOT_MARKER) || needsAuth,
+                needsAuth = needsAuth,
             )
         } catch (_: Exception) {
             Result(up = false, isDsh = false)

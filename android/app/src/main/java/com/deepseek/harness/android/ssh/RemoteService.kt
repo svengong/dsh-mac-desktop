@@ -1,6 +1,7 @@
 package com.deepseek.harness.android.ssh
 
 import com.deepseek.harness.android.R
+import com.deepseek.harness.android.net.HttpProbe
 import org.json.JSONObject
 
 /**
@@ -15,12 +16,18 @@ import org.json.JSONObject
  */
 class RemoteService(private val shell: RemoteShell, private val homeExpression: String) {
 
-    private companion object {
+    companion object {
         /** Mirrors connection.js PEER_WAIT_ATTEMPTS (6 tries). */
-        const val PEER_WAIT_ATTEMPTS = 6
+        private const val PEER_WAIT_ATTEMPTS = 6
 
         /** Mirrors connection.js PEER_WAIT_INTERVAL_MS (1s between tries). */
-        const val PEER_WAIT_INTERVAL_MS = 1000L
+        private const val PEER_WAIT_INTERVAL_MS = 1000L
+
+        internal fun probeCommand(port: Int): String =
+            "response=\$(curl -sL --max-time 5 http://127.0.0.1:$port/ -w \"__DSH_HTTP_%{http_code}__\" 2>/dev/null) || exit 1; " +
+                "case \"\$response\" in *${HttpProbe.BOOT_MARKER}*|" +
+                "*\"${HttpProbe.LEGACY_AUTH_NOTICE}\"*__DSH_HTTP_401__|" +
+                "*${HttpProbe.AUTH_QR_NOTICE}*${HttpProbe.AUTH_PAIRING_ELEMENT}*__DSH_HTTP_401__) echo 1 ;; *) echo 0 ;; esac"
     }
 
     data class State(val pid: Int, val port: Int, val version: String, val url: String)
@@ -211,9 +218,7 @@ class RemoteService(private val shell: RemoteShell, private val homeExpression: 
      */
     suspend fun probePort(port: Int): Boolean {
         if (port !in 1..65535) return false
-        val probe = "body=\$(curl -sL --max-time 5 http://127.0.0.1:${port}/ 2>/dev/null); " +
-            "case \"\$body\" in *__DSH_BOOT__*|*\"dsh web authentication required\"*) echo 1 ;; *) echo 0 ;; esac"
-        return shell.run(probe, timeoutMs = 20_000).lines.any { it.trim() == "1" }
+        return shell.run(probeCommand(port), timeoutMs = 20_000).contains("1")
     }
 
     // ── lifecycle ───────────────────────────────────────────────────────────

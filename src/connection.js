@@ -77,6 +77,11 @@ const HEALTH_FAILURE_THRESHOLD = 2
 // restart only ever pays a few seconds of delay.
 const PEER_WAIT_INTERVAL_MS = 1000
 const PEER_WAIT_ATTEMPTS = 6
+const DSH_BOOT_MARKER = '__DSH_BOOT__'
+const DSH_LEGACY_AUTH_NOTICE = 'dsh web authentication required'
+// Identifiers in the Remote connection login document and its shared script.
+const DSH_AUTH_QR_NOTICE = 'qr-notice'
+const DSH_AUTH_PAIRING_ELEMENT = 'dsh-device-pairing'
 // `dsh web --no-open` landed in the official artifact at 0.1.1-rc.1 (the
 // "open the ready Web UI by default" change). Older artifacts abort the boot
 // on the unknown option, so only runtimes at or above this floor are given the
@@ -176,17 +181,18 @@ function probeOnce(url, { headers = null, hops = 3 } = {}) {
             return
           }
         }
+        const needsAuth = status === 401 && (body.includes(DSH_LEGACY_AUTH_NOTICE)
+          || (body.includes(DSH_AUTH_QR_NOTICE) && body.includes(DSH_AUTH_PAIRING_ELEMENT)))
         resolve({
           up: true,
-          isDsh: body.includes('__DSH_BOOT__')
-            || (status === 401 && body.includes('dsh web authentication required')),
+          isDsh: body.includes(DSH_BOOT_MARKER) || needsAuth,
           // True when the service answered with the harness's own auth
           // notice: it is up, but this caller holds neither a launch token
           // nor a live session cookie, so a window pointed at it would
           // render nothing but the 401 page. Callers that have a token URL
           // to present can ignore this; those that do not must restart the
           // service to obtain one.
-          needsAuth: status === 401 && body.includes('dsh web authentication required'),
+          needsAuth,
         })
       })
       response.on('error', () => resolve({ up: false, isDsh: false, needsAuth: false }))
@@ -1710,8 +1716,8 @@ class ConnectionManager extends EventEmitter {
    *
    * Since 0.1.2-alpha the index sits behind launch-token auth, so a bare
    * `GET /` does NOT return the boot page: it answers 401 with the harness's
-   * own "dsh web authentication required" notice, and a token URL answers a
-   * 303 with an EMPTY body. A probe that only looked for `__DSH_BOOT__` in
+   * own login page or legacy auth notice, and a token URL answers a 303
+   * with an EMPTY body. A probe that only looked for `__DSH_BOOT__` in
    * the un-followed body therefore reported a perfectly healthy service as
    * dead, and every connect reaped and respawned it — the "update/restart
    * flashes and nothing happens" symptom. Both shapes count as live here;
@@ -1730,7 +1736,9 @@ class ConnectionManager extends EventEmitter {
     if (!Number.isInteger(port) || port <= 0) return false
     const result = await this.remoteRun(
       settings.ssh.host,
-      `body=$(curl -sL --max-time 5 http://127.0.0.1:${port}/ 2>/dev/null); case "$body" in *__DSH_BOOT__*|*"dsh web authentication required"*) echo 1 ;; *) echo 0 ;; esac`,
+      `response=$(curl -sL --max-time 5 http://127.0.0.1:${port}/ -w "__DSH_HTTP_%{http_code}__" 2>/dev/null) || exit 1; `
+      + `case "$response" in *${DSH_BOOT_MARKER}*|*"${DSH_LEGACY_AUTH_NOTICE}"*__DSH_HTTP_401__|`
+      + `*${DSH_AUTH_QR_NOTICE}*${DSH_AUTH_PAIRING_ELEMENT}*__DSH_HTTP_401__) echo 1 ;; *) echo 0 ;; esac`,
       { timeoutMs: 20_000 },
     ).catch(() => null)
     if (result === null || result.code !== 0) return false

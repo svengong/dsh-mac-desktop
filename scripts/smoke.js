@@ -664,6 +664,8 @@ async function main() {
   // happens" symptom. This asserts the fixed command, including that it does
   // not depend on word-splitting (it runs under zsh on many hosts).
   {
+    let authStatus = 401
+    let authBody = 'dsh web authentication required; reopen the URL printed by dsh web.\n'
     const authForProbe = http.createServer((req, res) => {
       const url = new URL(req.url, 'http://127.0.0.1')
       if (url.searchParams.has('token')) {
@@ -676,8 +678,8 @@ async function main() {
         res.end('<html>__DSH_BOOT__</html>')
         return
       }
-      res.writeHead(401, { 'content-type': 'text/plain' })
-      res.end('dsh web authentication required; reopen the URL printed by dsh web.\n')
+      res.writeHead(authStatus, { 'content-type': 'text/html' })
+      res.end(authBody)
     })
     await new Promise(resolve => authForProbe.listen(0, '127.0.0.1', resolve))
     const probePort = authForProbe.address().port
@@ -702,8 +704,8 @@ async function main() {
       const urlMatch = /curl -sL --max-time \d+ (http:\/\/[^\s)]+)/u.exec(inner)
       if (urlMatch === null) return { code: 1, lines: ['unrecognised probe'] }
       const probe = await probeOnce(urlMatch[1])
-      // The remote command echoes 1 ONLY when the body carries the boot marker
-      // or the auth notice — i.e. `isDsh`, not merely "something answered".
+      // The remote command echoes 1 only for the boot marker or a recognized
+      // login response, which is the same classification as `isDsh`.
       // Using `up` here would adopt any unrelated web server, which is the
       // exact failure the next assertion guards against.
       return { code: 0, lines: [probe.isDsh === true ? '1' : '0'] }
@@ -713,6 +715,15 @@ async function main() {
     assert.ok(/curl -sL\b/u.test(captured), 'the probe must follow the token redirect (curl -L)')
     assert.ok(/authentication required/u.test(captured), 'the 401 auth notice must count as live too')
     assert.ok(!captured.includes("'"), 'the probe command must not use single quotes')
+
+    authBody = '<div id="qr-notice" hidden></div><script>document.querySelector("dsh-device-pairing")</script>'
+    const loginProbe = await probeOnce(`http://127.0.0.1:${probePort}/`)
+    assert.strictEqual(loginProbe.isDsh, true, 'the current Remote connection page is a live harness')
+    assert.strictEqual(loginProbe.needsAuth, true)
+    assert.strictEqual(await prober.remoteProbePort({ ssh: { host: 'stub' } }, probePort), true)
+    authStatus = 200
+    assert.strictEqual(await prober.remoteProbePort({ ssh: { host: 'stub' } }, probePort), false,
+      'the login page identifiers only count on a 401 response')
     authForProbe.close()
 
     // A dead port and a foreign listener still read as not-dsh, so the fix

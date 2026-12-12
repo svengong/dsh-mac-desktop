@@ -351,16 +351,21 @@ class ConnectionManager(
         if (!LocalNet.awaitTcp(port, timeoutMs = 15_000)) {
             throw IllegalStateException("隧道建立超时（本地端口 $port 未就绪）。请检查 SSH 配置后重试。")
         }
-        val webUrl = HttpProbe.rehostUrl(announcedUrl, port).ifBlank { "http://127.0.0.1:$port/" }
-        val verdict = if (announcedUrl.isNotBlank()) HttpProbe.tokenAccepted(webUrl) else null
-        val probe = HttpProbe.probe(webUrl)
-        if (epoch != myEpoch) return verdict
+        val bareUrl = "http://127.0.0.1:$port/"
+        val probe = HttpProbe.probe(bareUrl)
+        if (epoch != myEpoch) return null
         if (!probe.up) {
             throw IllegalStateException("隧道已建立，但本地端口没有响应。")
         }
+        if (!probe.isDsh) {
+            throw IllegalStateException("隧道已建立，但该端口响应的不是 DeepSeek Harness。")
+        }
+        val launchUrl = HttpProbe.rehostUrl(announcedUrl, port)
+        val verdict = if (launchUrl.isNotBlank()) HttpProbe.tokenAccepted(launchUrl) else null
+        if (epoch != myEpoch) return verdict
         _state.value = ConnectionState.Ready(
             deviceId = target.id,
-            url = webUrl,
+            url = if (verdict == false) bareUrl else launchUrl.ifBlank { bareUrl },
             localPort = port,
             remotePort = remotePort,
             detail = "已连接（${target.name}，隧道转发）",
@@ -421,8 +426,12 @@ class ConnectionManager(
                 delay(HEALTH_INTERVAL_MS)
                 if (epoch != myEpoch) return@launch
                 val ready = _state.value as? ConnectionState.Ready ?: return@launch
-                val probe = HttpProbe.probe(ready.url, timeoutMs = 3000)
-                if (probe.up) {
+                // The unauthenticated login page is enough to prove the host
+                // is alive. Health checks should leave the launch token to the
+                // WebView instead of exchanging it for another cookie.
+                val probe = HttpProbe.probe("http://127.0.0.1:${ready.localPort}/", timeoutMs = 3000)
+                if (!isActive || epoch != myEpoch) return@launch
+                if (probe.isDsh) {
                     failures = 0
                 } else {
                     failures += 1
