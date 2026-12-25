@@ -750,19 +750,20 @@ body.shell-workspace {
   min-width: 0;
 }
 
-/* Breathing title: the single "I'm alive" signal. Error stops it — a
-   terminal state should feel settled, not still working. */
+/* Only live work animates. Failure and cancellation banners can stay open for days. */
 .loading-title {
   font-size: 18px;
   font-weight: 600;
   letter-spacing: 0.01em;
+}
+.loading-panel[data-tone="busy"] .loading-title,
+.loading-panel[data-tone="idle"] .loading-title {
   animation: title-breathe 2.4s ease-in-out infinite;
 }
 .loading-panel[data-tone="idle"] .loading-title {
   animation-duration: 3.6s; /* pre-connect is quieter — slower breath */
 }
 .loading-panel[data-tone="error"] .loading-title {
-  animation: none;
   color: var(--ds-danger);
 }
 

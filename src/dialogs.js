@@ -110,9 +110,6 @@ class SetupDialog {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
-        // Same reason as the harness view: the settings panel must not be
-        // throttled while its window is in the background.
-        backgroundThrottling: false,
       },
     })
     // Do not addChildView here: open() is the single place that attaches the

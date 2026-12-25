@@ -90,6 +90,11 @@ api.onTheme(theme => {
 
 const loadingLog = $('loading-log')
 const LOADING_LOG_MAX_LINES = 200
+function scrollLoadingLog() {
+  if (!document.hidden && !$('loading-panel').classList.contains('hidden')) {
+    loadingLog.scrollTop = loadingLog.scrollHeight
+  }
+}
 
 api.onLog(line => {
   loadingLog.textContent += `${line}\n`
@@ -98,7 +103,7 @@ api.onLog(line => {
   if (lines.length > LOADING_LOG_MAX_LINES + 1) {
     loadingLog.textContent = lines.slice(-LOADING_LOG_MAX_LINES).join('\n')
   }
-  loadingLog.scrollTop = loadingLog.scrollHeight
+  scrollLoadingLog()
 })
 
 function renderLoadingActions(actions) {
@@ -178,13 +183,27 @@ function refreshWait() {
   const seconds = Math.max(0, Math.round((Date.now() - loadingSince) / 1000))
   $('loading-wait').textContent = seconds > 0 ? `已等待 ${seconds}s` : ''
 }
-function startWaitTimer() {
-  if (waitTimer !== null) return
-  waitTimer = setInterval(refreshWait, 1000)
+// Keep the start time across occlusion, but only tick while the user can see it.
+function syncWaitTimer() {
+  if (loadingSince === null || document.hidden) {
+    if (waitTimer !== null) clearInterval(waitTimer)
+    waitTimer = null
+    $('loading-wait').textContent = ''
+  } else if (waitTimer === null) {
+    refreshWait()
+    waitTimer = setInterval(refreshWait, 1000)
+  }
 }
-function stopWaitTimer() {
-  if (waitTimer !== null) { clearInterval(waitTimer); waitTimer = null }
-  $('loading-wait').textContent = ''
+document.addEventListener('visibilitychange', () => {
+  syncWaitTimer()
+  scrollLoadingLog()
+})
+
+function setLoadingTone(tone) {
+  $('loading-panel').dataset.tone = tone
+  const waiting = tone === 'busy' || tone === 'idle'
+  loadingSince = waiting ? (loadingSince ?? Date.now()) : null
+  syncWaitTimer()
 }
 
 // 加载面板显示决策表：
@@ -194,17 +213,14 @@ function renderLoading(state) {
   const panel = $('loading-panel')
   const show = state.view === 'harness' && state.connForm !== true
     && (state.progress !== null || !state.harnessReady || state.connState !== 'ready')
+  const wasHidden = panel.classList.contains('hidden')
   panel.classList.toggle('hidden', !show)
   if (!show) {
     loadingSince = null
-    stopWaitTimer()
+    syncWaitTimer()
     return
   }
-  if (loadingSince === null) {
-    loadingSince = Date.now()
-    refreshWait()
-  }
-  startWaitTimer()
+  if (wasHidden) scrollLoadingLog()
 
   // 首次进入加载态：回放会话日志历史（窗口可能晚于连接流程打开，
   // 或刚从设置页切回来）。实时行会继续经 onLog 追加在历史之后。
@@ -214,13 +230,13 @@ function renderLoading(state) {
       if (typeof text !== 'string' || text === '') return
       const live = loadingLog.textContent
       loadingLog.textContent = live === '' ? `${text}\n` : `${text}\n${live}`
-      loadingLog.scrollTop = loadingLog.scrollHeight
+      scrollLoadingLog()
     }).catch(() => {})
   }
 
   // 阻塞型进度（初始化构建 / 更新并重启）优先于连接状态显示。
   if (state.progress !== null && typeof state.progress === 'object') {
-    panel.dataset.tone = 'busy'
+    setLoadingTone(state.progress.tone ?? 'busy')
     $('loading-title').textContent = state.progress.title || '执行中…'
     $('loading-status').textContent = state.progress.status || ''
     renderLoadingActions(state.progress.actions)
@@ -269,7 +285,7 @@ function renderLoading(state) {
   if (state.connState !== 'ready' && state.connState !== 'error' && !state.detached) {
     actions = [{ label: '取消', name: 'cancel-connect' }]
   }
-  panel.dataset.tone = tone
+  setLoadingTone(tone)
   $('loading-title').textContent = title
   $('loading-status').textContent = status
   renderLoadingActions(actions)

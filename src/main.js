@@ -466,6 +466,7 @@ function trackSessionTask(session, promise) {
           session.connection.log(`✗ 任务异常终止：${detail}`)
         }
         const progress = {
+          tone: 'error',
           title: '任务异常终止',
           status: detail,
           actions: [{ label: '重试', name: 'run-init', primary: true }, { label: '关闭', name: 'dismiss-progress' }],
@@ -540,6 +541,7 @@ async function cancelSessionTask(session) {
   const stillPending = [session.taskPromise, session.connectionTaskPromise].some(promise => promise !== null && promise !== undefined)
   if (hadProgress) {
     setSessionProgress(session, {
+      tone: 'cancelled',
       title: '更新已取消',
       status: '窗口已切换，旧版本继续运行。可从设置重新更新。',
       actions: [
@@ -623,7 +625,7 @@ function spawnUpdateWorker(session, view, version, nodeRange) {
     runtimeStore.clearPendingUpdate(view)
     const message = `无法启动后台更新任务：${error.message}`
     routeSessionLine(session, `✗ ${message}`)
-    setSessionProgress(session, { title: '更新失败', status: message, actions: [
+    setSessionProgress(session, { tone: 'error', title: '更新失败', status: message, actions: [
       { label: '重试', name: 'run-update', primary: true },
     ] })
   })
@@ -676,22 +678,20 @@ function observeUpdateWorker(session) {
         setSessionProgress(session, null)
         routeSessionLine(session, `✗ 重启服务失败：${String(error.message || error)}`)
       })
-    } else if (phase === 'error') {
-      routeSessionLine(session, `✗ 官方产物更新失败：${status.error || '未知错误'}`)
+    } else {
+      const message = phase === 'error' ? (status.error || '未知错误') : '更新任务进程已退出且未完成，可稍后重试。'
+      routeSessionLine(session, `✗ 官方产物更新失败：${message}`)
       runtimeStore.clearUpdateStatus(view)
       runtimeStore.clearCancelToken(view)
       setSessionProgress(session, {
+        tone: 'error',
         title: '更新失败（官方产物）',
-        status: status.error || '未知错误',
+        status: message,
         actions: [
           { label: '重试', name: 'run-update', primary: true },
           { label: '放弃', name: 'dismiss-progress' },
         ],
       })
-    } else {
-      routeSessionLine(session, '更新任务进程已退出且未完成，可稍后重试。')
-      runtimeStore.clearUpdateStatus(view)
-      runtimeStore.clearCancelToken(view)
     }
     return
   }
@@ -1531,11 +1531,8 @@ function createBrowserWindow(bounds = null) {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      // Same reason as the harness/settings views: a workspace window that
-      // another window fully covers (or that sits in the background) must
-      // keep its shell-frame timers running — the loading panel's wait
-      // counter and log autoscroll would otherwise freeze to ~1 tick/minute.
-      backgroundThrottling: false,
+      // Keep Electron's default background throttling on every view. A single
+      // opt-out keeps the entire hidden window compositing frames.
     },
   })
   // Windows/Linux: keep the application menu (so Ctrl+N / Ctrl+, accelerators
@@ -1910,7 +1907,6 @@ function createWorkspace(deviceKey = null, options = {}) {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      backgroundThrottling: false,
     },
   })
   win.contentView.addChildView(harnessView)
@@ -2300,6 +2296,7 @@ function onSessionConnectFailed(session, error) {
   // shell:log-dump), so the reason is visible without opening the log file.
   const progress = {
     kind: CONNECT_FAILED_BANNER,
+    tone: 'error',
     title: '连接失败',
     status: detail,
     // `retry-connect` is the action the shell actually handles (see the
@@ -2516,6 +2513,7 @@ async function startWithSettingsInner(workspace) {
     }
     if (outcome.ok === false) {
       setProgress(workspace, {
+        tone: 'error',
         title: '初始化失败',
         status: String(outcome.error?.message || outcome.error || '安装官方产物失败。'),
         actions: [{ label: '重试', name: 'run-init', primary: true }],
@@ -2559,6 +2557,7 @@ async function runInitInner(workspace) {
     connectSession(session)
   } else {
     setProgress(workspace, {
+      tone: 'error',
       title: '初始化失败',
       status: String(outcome.error?.message || outcome.error || '安装官方产物失败。'),
       actions: [{ label: '重试', name: 'run-init', primary: true }],
@@ -2800,6 +2799,7 @@ const actions = {
       } else {
         const diagnosis = await diagnoseFailure(session)
         setProgress(target, {
+          tone: 'error',
           title: '更新失败',
           status: `${String(outcome.error?.message || outcome.error)}\n\n${diagnosis}`,
           actions: [
@@ -3390,6 +3390,8 @@ function registerIpc() {
 
 async function runSmoke() {
   const { parseTarget: parse, shellQuote, remotePath, tunnelArgs } = require('./ssh')
+  // The smoke bootstrap skips the regular IPC registrations.
+  ipcMain.handle('shell:log-dump', () => '')
   const checks = []
   const check = async (name, fn) => {
     await fn()
@@ -3531,6 +3533,42 @@ async function runSmoke() {
     if (shouldReloadAfterBootFailure({ ...base, loadedUrl: 'http://127.0.0.1:3081/' }) !== false) throw new Error('changed URL must not reload')
     if (shouldReloadAfterBootFailure({ ...base, reloads: BOOT_RELOAD_LIMIT }) !== false) throw new Error('cap must stop reloading')
     if (!BOOT_FAILURE_PROBE.includes('Failed to load plugins')) throw new Error('probe must match the failure card text')
+  })
+  await check('failed initialization stops painting and timing the loading banner', async () => {
+    const { once } = require('node:events')
+    const workspace = createWorkspace('ssh:failed-init-smoke', { autoOpen: false })
+    const { window: win, harnessView, session } = workspace
+    try {
+      await once(win.webContents, 'did-finish-load')
+      if (!win.webContents.backgroundThrottling || !harnessView.webContents.backgroundThrottling) {
+        throw new Error('workspace views must allow background throttling')
+      }
+      session.connection.isBuilt = async () => false
+      session.updater.runPipeline = async () => ({ ok: false, error: new Error('fixture failure') })
+      await startWithSettingsInner(workspace)
+      // shell:state IPC and executeJavaScript can arrive out of order.
+      const expectBanner = async (title, condition) => {
+        const deadline = Date.now() + 5000
+        while (Date.now() < deadline) {
+          const matches = await win.webContents.executeJavaScript(`
+            document.getElementById('loading-title').textContent === ${JSON.stringify(title)}
+              && (${condition})
+          `)
+          if (matches) return
+          await new Promise(resolve => setTimeout(resolve, 25))
+        }
+        throw new Error(`Unexpected loading banner: ${title}`)
+      }
+      await expectBanner('初始化失败', `
+        getComputedStyle(document.getElementById('loading-title')).animationName === 'none'
+          && waitTimer === null && loadingSince === null
+          && document.querySelector('#loading-actions button')?.textContent === '重试'
+      `)
+      setProgress(workspace, { title: '初始化' })
+      await expectBanner('初始化', 'loadingSince !== null')
+    } finally {
+      win.destroy()
+    }
   })
   await check('first SSH install loads the ready tunnel once', async () => {
     const { createServer } = require('node:http')
