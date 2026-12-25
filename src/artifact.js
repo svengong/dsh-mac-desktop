@@ -19,6 +19,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { fetchJson } = require('./update-manager')
 const { runCommand } = require('./runner')
+const { PRESET_CHECK } = require('./preset-check')
 const { NPM_PACKAGE, npmArtifactVersion } = require('./runtime-layout')
 const { compareVersions } = require('./components')
 const { npmFor } = require('./platform')
@@ -309,16 +310,17 @@ async function installNpmArtifact({ nodeBin, npmBin, runtimeDir, spec, env, onLi
   // A version or file-existence check alone misses broken runtime imports.
   const probeHome = fs.mkdtempSync(path.join(runtimeDir, '.boot-check-'))
   try {
-    const result = await runCommand({
+    const probe = {
       cmd: nodeBin,
-      args: [path.join(runtimeDir, 'node_modules', NPM_PACKAGE, 'lib', 'bin.js'), ...BOOT_CHECK_ARGS],
       cwd: runtimeDir,
       env: { ...(env ?? process.env), DSH_HOME: probeHome },
       timeoutMs: BOOT_CHECK_TIMEOUT_MS,
       owner,
       shouldAbort,
-    })
-    assertArtifactBoot(result, spec)
+    }
+    const bin = path.join(runtimeDir, 'node_modules', NPM_PACKAGE, 'lib', 'bin.js')
+    assertArtifactBoot(await runCommand({ ...probe, args: [bin, ...BOOT_CHECK_ARGS] }), spec)
+    assertArtifactBoot(await runCommand({ ...probe, args: ['-e', PRESET_CHECK] }), spec)
   } finally {
     fs.rmSync(probeHome, { recursive: true, force: true })
   }

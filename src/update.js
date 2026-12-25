@@ -13,6 +13,7 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const { runCommand } = require('./runner')
+const { PRESET_CHECK } = require('./preset-check')
 const { remotePath, shellQuote, remoteToolchainPrefix } = require('./ssh')
 const { resolveTools } = require('./tools')
 const { isNewerVersion } = require('./components')
@@ -497,7 +498,9 @@ class Updater {
         REMOTE_PREFIX,
         `cd ${versionDir} && probe=$(mktemp -d ${versionDir}/.boot-check-XXXXXX) || exit 1;`,
         `trap 'rm -rf "$probe"' EXIT;`,
-        `DSH_HOME="$probe" node node_modules/${NPM_PACKAGE}/lib/bin.js ${BOOT_CHECK_ARGS.map(shellQuote).join(' ')}`,
+        'export DSH_HOME="$probe";',
+        `node node_modules/${NPM_PACKAGE}/lib/bin.js ${BOOT_CHECK_ARGS.map(shellQuote).join(' ')} > /dev/null &&`,
+        `node -e ${shellQuote(PRESET_CHECK)}`,
       ].join(' '), { timeoutMs: BOOT_CHECK_TIMEOUT_MS, shouldAbort: () => this.cancelled })
       if (this.cancelled) this.throwCancelled()
       assertArtifactBoot(verify, spec)

@@ -460,8 +460,8 @@ async function main() {
   // npm succeeds and writes a valid package manifest, but the CLI cannot load.
   {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-artifact-boot-'))
-    const runtimeDir = path.join(root, 'candidate')
-    fs.mkdirSync(runtimeDir)
+    const runtimeDir = path.join(root, 'runtime', 'candidate')
+    fs.mkdirSync(runtimeDir, { recursive: true })
     try {
       fs.writeFileSync(path.join(runtimeDir, 'install'), `
         const fs = require('node:fs')
@@ -485,6 +485,44 @@ async function main() {
       `
       assert.strictEqual(await installNpmArtifact(request), 'npm:1.2.3')
       assert.ok(!fs.readdirSync(runtimeDir).some(name => name.startsWith('.boot-check-')))
+
+      // A clean web dump can succeed while a selected custom preset cannot
+      // start. Simulate the candidate's profile composer, including its write.
+      const web = path.join(root, 'profiles', 'web')
+      const modules = path.join(runtimeDir, 'node_modules', '@deepseek-ai')
+      const boot = path.join(modules, 'dsh-app-boot')
+      fs.mkdirSync(web, { recursive: true })
+      fs.mkdirSync(boot)
+      fs.writeFileSync(path.join(web, 'package.json'), '{}')
+      fs.writeFileSync(path.join(boot, 'index.js'), `
+        const fs = require('node:fs')
+        exports.PROFILE_COMPATIBILITY_FILENAME = 'compatibility.json'
+        exports.loadProfileDirectory = (_, dir) => {
+          fs.writeFileSync(dir + '/package.json', '{"migrated":true}')
+          return { layers: [{ patches: [
+            { name: '@deepseek-ai/dsh-agent-preset', config: {
+              id: 'custom', plugins: [{ group: true, config: [
+                { name: '@deepseek-ai/dsh-workflow-ptc' },
+                { name: '@deepseek-ai/dsh-tool-workflow', disabled: true },
+              ] }],
+            } },
+          ] }] }
+        }
+        exports.loadOptionalPatches = (_, file) => fs.existsSync(file) ? JSON.parse(fs.readFileSync(file)) : []
+        exports.composeEntries = layers => layers.flat()
+      `)
+      const select = selectedDefault => fs.writeFileSync(path.join(web, 'cordis.patch.yml'), JSON.stringify([
+        { name: '@deepseek-ai/dsh-agent-preset-registry', config: { default: 'standard', selectedDefault } },
+      ]))
+      select('custom')
+      await assert.rejects(installNpmArtifact(request), /默认预设「custom」.*dsh-workflow-ptc/)
+      assert.strictEqual(fs.readFileSync(path.join(web, 'package.json'), 'utf8'), '{}')
+      assert.ok(!fs.readdirSync(runtimeDir).some(name => name.startsWith('.boot-check-')))
+      select('standard')
+      assert.strictEqual(await installNpmArtifact(request), 'npm:1.2.3')
+      select('custom')
+      fs.writeFileSync(path.join(modules, 'dsh-workflow-ptc.js'), '')
+      assert.strictEqual(await installNpmArtifact(request), 'npm:1.2.3')
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
