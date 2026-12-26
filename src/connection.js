@@ -70,6 +70,7 @@ const LOG_RING_LINES = 300
 // reload, an externally-owned or remote service restarting on a new port).
 const HEALTH_INTERVAL_MS = 4000
 const HEALTH_FAILURE_THRESHOLD = 2
+const SERVICE_PROBE_TIMEOUT_MS = 10_000
 // Grace period for following a peer shell that is mid-startup, before we
 // conclude nothing is serving and take over the restart ourselves. Long enough
 // to cover a peer's port announcement (it polls every 200ms for up to 30s, but
@@ -151,12 +152,12 @@ function extractPayload(lines, beginMarker, endMarker) {
  *   Treating that as "not dsh" made the reuse path reject its own service and
  *   respawn on every connect.
  * @param {string} url - target URL (may carry the one-shot `token` query).
- * @param {object} options - headers to send, remaining redirect hops.
- * @returns {Promise<{up: boolean, isDsh: boolean}>}
+ * @param {object} options - headers, remaining redirect hops and socket timeout.
+ * @returns {Promise<{up: boolean, isDsh: boolean, reason?: string}>}
  */
-function probeOnce(url, { headers = null, hops = 3 } = {}) {
+function probeOnce(url, { headers = null, hops = 3, timeoutMs = 2000 } = {}) {
   return new Promise(resolve => {
-    const options = { timeout: 2000 }
+    const options = { timeout: timeoutMs }
     if (headers !== null && headers !== undefined) options.headers = headers
     const request = http.get(url, options, response => {
       const chunks = []
@@ -177,7 +178,7 @@ function probeOnce(url, { headers = null, hops = 3 } = {}) {
             ? { cookie: cookies.map(entry => String(entry).split(';')[0]).join('; ') }
             : headers
           if (next !== '') {
-            resolve(probeOnce(next, { headers: carried, hops: hops - 1 }))
+            resolve(probeOnce(next, { headers: carried, hops: hops - 1, timeoutMs }))
             return
           }
         }
@@ -197,12 +198,20 @@ function probeOnce(url, { headers = null, hops = 3 } = {}) {
       })
       response.on('error', () => resolve({ up: false, isDsh: false, needsAuth: false }))
     })
+    const failed = reason => resolve({ up: false, isDsh: false, needsAuth: false, reason })
     request.on('timeout', () => {
+      failed('ETIMEDOUT')
       request.destroy()
-      resolve({ up: false, isDsh: false, needsAuth: false })
     })
-    request.on('error', () => resolve({ up: false, isDsh: false, needsAuth: false }))
+    request.on('error', error => failed(error.code || 'HTTP_ERROR'))
   })
+}
+
+// Only the browser needs to log in. Every GET with a launch token can mint
+// another durable device credential, even if the caller times out. Probe the
+// login page on the actual local listener (also the local end of SSH).
+function probeService(url, timeoutMs = SERVICE_PROBE_TIMEOUT_MS) {
+  return probeOnce(`http://127.0.0.1:${urlPort(url)}/`, { hops: 0, timeoutMs })
 }
 
 function sleep(ms) {
@@ -271,7 +280,7 @@ function rehostUrl(url, port) {
  */
 function tokenAccepted(url) {
   return new Promise(resolve => {
-    const request = http.get(url, { timeout: 2000 }, response => {
+    const request = http.get(url, { timeout: SERVICE_PROBE_TIMEOUT_MS }, response => {
       const status = response.statusCode ?? 0
       response.resume()
       if (status >= 300 && status < 400) resolve(true)
@@ -321,11 +330,12 @@ async function processGroupOf(pid) {
 async function waitReady(url, timeoutMs = READY_TIMEOUT_MS) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    const probe = await probeOnce(url)
-    if (probe.up) return probe
-    await sleep(PROBE_INTERVAL_MS)
+    const remaining = Math.max(1, deadline - Date.now())
+    const probe = await probeService(url, Math.min(remaining, SERVICE_PROBE_TIMEOUT_MS))
+    if (probe.up && probe.isDsh) return probe
+    await sleep(Math.min(PROBE_INTERVAL_MS, Math.max(0, deadline - Date.now())))
   }
-  throw new Error(`等待 ${url} 就绪超时（${Math.round(timeoutMs / 1000)} 秒）。请打开服务日志排查。`)
+  throw new Error(`等待端口 ${urlPort(url)} 就绪超时（${Math.round(timeoutMs / 1000)} 秒）。请打开服务日志排查。`)
 }
 
 // `expandHome` (platform-aware, also handles `~\\`) comes from platform.js as
@@ -448,28 +458,26 @@ class ConnectionManager extends EventEmitter {
     if (this.healthInFlight) return
     const url = this.url()
     if (url === '' || urlPort(url) === 0) return
-    let probe
-    try {
-      probe = await probeOnce(url)
-    } catch {
-      probe = { up: false, isDsh: false }
-    }
-    if (probe.up && probe.isDsh) {
-      this.healthFailures = 0
-      return
-    }
-    // Require consecutive failures so a transient blip (a brief restart
-    // window or a slow response) never triggers a full reconnect loop.
-    this.healthFailures += 1
-    if (this.healthFailures < HEALTH_FAILURE_THRESHOLD) return
-    this.healthFailures = 0
-    this.log(`健康检查发现服务不可用（${url}），自动重连…`)
+    const epoch = this.connectEpoch
     this.healthInFlight = true
     try {
+      const probe = await probeService(url)
+      if (this.healthTimer === null || this.status.state !== 'ready'
+        || this.connectEpoch !== epoch || this.url() !== url) return
+      if (probe.up && probe.isDsh) {
+        this.healthFailures = 0
+        return
+      }
+      // A slow local event loop is not proof that the service exited.
+      if (this.status.mode === 'local' && probe.reason === 'ETIMEDOUT') {
+        this.healthFailures = 0
+        return
+      }
+      if (++this.healthFailures < HEALTH_FAILURE_THRESHOLD) return
+      this.healthFailures = 0
+      this.log(`健康检查发现服务不可用（端口 ${urlPort(url)}），自动重连…`)
       await this.connect()
     } catch (error) {
-      // connect() normally surfaces failures via the status event rather than
-      // rejecting; guard against any surprise so the monitor keeps running.
       this.log(`自动重连异常：${String(error.message || error)}`)
     } finally {
       this.healthInFlight = false
@@ -477,9 +485,10 @@ class ConnectionManager extends EventEmitter {
   }
 
   log(line) {
-    this.logRing.push(line)
+    const safe = String(line).replace(/([?&]token=)[^&\s#]+/giu, '$1[已隐藏]')
+    this.logRing.push(safe)
     if (this.logRing.length > LOG_RING_LINES) this.logRing.shift()
-    this.onLog(line)
+    this.onLog(safe)
   }
 
   dumpLog() {
@@ -886,14 +895,8 @@ class ConnectionManager extends EventEmitter {
         // then rebuild the local forward to that exact port.
         await this.restartRemoteService(settings)
         await this.startTunnelOnFreePort(settings, this.remotePort)
-        // A restart mints a NEW launch token, so the one the previous service
-        // printed is dead the moment its replacement takes over — and the
-        // ready status below is exactly what every window navigates to. Re-host
-        // the URL THIS launch announced onto the rebuilt forward before the
-        // readiness probe, so the probe authenticates (303 → 200) and the
-        // window opens a live token instead of the harness's "dsh web
-        // authentication required" notice. Leaving the pre-restart URL in place
-        // here is what made the remote update flow end on that page.
+        // Re-host the fresh launch token for windows following the ready
+        // status. Readiness itself checks only the tunnel's login page.
         this.remoteWebUrl = rehostUrl(this.remoteAnnouncedUrl, this.localPort)
         await waitReady(this.url())
         // Emit the new URL: windows follow the port that actually serves, and
@@ -925,8 +928,8 @@ class ConnectionManager extends EventEmitter {
         return
       }
       const url = this.url()
-      const probe = await probeOnce(url)
-      if (probe.up) {
+      const probe = await probeService(url)
+      if (probe.up && probe.isDsh) {
         // An externally-owned service (the shell adopted an already-listening
         // port) still needs a restart for Harness updates to take effect:
         // the host process must reload its profile. Resolve the real listener —
@@ -1025,7 +1028,7 @@ class ConnectionManager extends EventEmitter {
         ? state.url
         : ''
       const bare = `http://127.0.0.1:${state.port}`
-      const probe = await probeOnce(recorded !== '' ? recorded : bare)
+      const probe = await probeService(bare)
       // A live service we hold no token for is still the service this home has.
       // The browser may hold a cookie for this very authority (the local twin
       // keeps its port across a restart of the shell, unlike the ssh tunnel),
@@ -1079,7 +1082,7 @@ class ConnectionManager extends EventEmitter {
       version,
       readState: async () => this.readLocalState(settings),
       probePort: async port => {
-        const probe = await probeOnce(`http://127.0.0.1:${port}`)
+        const probe = await probeService(`http://127.0.0.1:${port}`)
         return probe.up && probe.isDsh
       },
     })
@@ -1097,7 +1100,7 @@ class ConnectionManager extends EventEmitter {
       // own service would kill the very host the peer just started (a new
       // token means the peer's window gets the 401 page). A missing token is
       // a degraded-but-usable state, not a reason to take over.
-      const peerProbe = await probeOnce(peerToken !== '' ? peerToken : `http://127.0.0.1:${peer.port}`)
+      const peerProbe = await probeService(`http://127.0.0.1:${peer.port}`)
       if (peerProbe.up && peerProbe.isDsh) {
         const sameVersion = peer.version === version
         this.localPort = peer.port
@@ -1547,7 +1550,7 @@ class ConnectionManager extends EventEmitter {
         // the one the service binds the session cookie to.
         this.remoteWebUrl = rehostUrl(fresh.url ?? '', this.localPort)
         const token = this.remoteWebUrl
-        const probe = await probeOnce(this.url())
+        const probe = await probeService(this.url())
         // A recorded token is only good while the service that minted it is
         // still the one answering: dsh-market restarts the host by itself and
         // leaves our state naming the previous launch, and the cookie-less

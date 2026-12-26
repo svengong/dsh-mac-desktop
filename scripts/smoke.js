@@ -786,7 +786,9 @@ async function main() {
   // only the token it minted, the way the real 0.2.1 harness does (303 to its
   // own token, 401 with the auth notice to anything else).
   const liveToken = 'fresh-token'
+  const restartRequests = []
   const restartServer = http.createServer((req, res) => {
+    restartRequests.push(req.url)
     const url = new URL(req.url, 'http://127.0.0.1')
     if (url.searchParams.get('token') === liveToken) {
       res.writeHead(303, { location: '/', 'set-cookie': 'dsh_session=live; Path=/' })
@@ -817,7 +819,9 @@ async function main() {
   const restartStatuses = []
   restartShell.on('status', status => restartStatuses.push(status))
   await restartShell.restartService()
+  await restartShell.healthTick()
   restartShell.stopHealthMonitor()
+  assert.deepStrictEqual(restartRequests, ['/', '/'], 'SSH readiness and health must not mint browser sessions')
   const readyAfterRestart = restartStatuses.filter(status => status.state === 'ready').pop()
   assert.ok(readyAfterRestart !== undefined, 'a service restart must report ready')
   assert.strictEqual(
@@ -836,6 +840,42 @@ async function main() {
   const deadTokenProbe = await probeOnce(`http://127.0.0.1:${forwardPort}/?token=dead-token`)
   assert.strictEqual(deadTokenProbe.needsAuth, true, 'a token the live service did not mint must be rejected')
   restartServer.close()
+
+  // A busy DSH home can take longer than the old two-second timeout. Never
+  // exchange a launch token just to detect readiness, even after a restart.
+  {
+    const requests = []
+    const server = http.createServer((req, res) => {
+      requests.push(req.url)
+      setTimeout(() => {
+        res.writeHead(401)
+        res.end('dsh web authentication required')
+      }, requests.length === 1 ? 2300 : 0)
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const local = shellFor('local')
+    const port = server.address().port
+    const launch = `http://127.0.0.1:${port}/?token=fixture-secret`
+    local.serviceVersion = async () => 'npm0.4.0-alpha.2'
+    local.localChild = {}
+    local.killChild = () => {}
+    local.spawnLocalService = async () => {
+      local.localPort = port
+      local.localWebUrl = launch
+      local.log('[web] dsh web: ' + launch)
+    }
+    try {
+      await local.restartService()
+      await local.healthTick()
+      assert.strictEqual(local.status.state, 'ready')
+      assert.strictEqual(local.url(), launch)
+      assert.deepStrictEqual(requests, ['/', '/'])
+      assert.ok(!local.dumpLog().includes('fixture-secret'))
+    } finally {
+      local.stopHealthMonitor()
+      server.close()
+    }
+  }
 
   // runner process registry: killActiveChildren must terminate every tracked
   // child (in-flight build, service, tunnel) so app quit never orphans one.
