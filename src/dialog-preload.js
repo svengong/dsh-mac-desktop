@@ -17,7 +17,7 @@ function subscribe(channel, callback) {
 contextBridge.exposeInMainWorld('desktopDialog', {
   getState: () => ipcRenderer.invoke('dialog:get-state'),
   pickDirectory: () => ipcRenderer.invoke('dialog:pick-directory'),
-  testSsh: target => ipcRenderer.invoke('dialog:test-ssh', target),
+  testSsh: (target, dshPath) => ipcRenderer.invoke('dialog:test-ssh', target, dshPath),
   save: settings => ipcRenderer.invoke('dialog:save', settings),
   closePanel: () => ipcRenderer.invoke('dialog:close-panel'),
   onSection: callback => subscribe('dialog:section', callback),

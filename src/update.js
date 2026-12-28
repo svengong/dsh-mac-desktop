@@ -26,6 +26,7 @@ const { OFFICIAL_REPO_URL } = require('./settings')
 const runtimeStore = require('./runtime-store')
 const { npmFor } = require('./platform')
 const { prepareLocalNode } = require('./node-bootstrap')
+const { usesExistingDsh, EXTERNAL_UPDATE_HINT } = require('./remote-dsh')
 const { prepareRemoteNode, readRemoteNodeEngine } = require('./remote-node')
 
 const LONG_TIMEOUT_MS = 45 * 60 * 1000
@@ -177,6 +178,7 @@ class Updater {
    * the active runtime is not an npm artifact (source-built or none).
    */
   async npmCurrentVersion(settings) {
+    if (usesExistingDsh(settings)) return 'npm:' + (await this.connection.existingDsh(settings)).version
     if (settings.mode === 'local') {
       const active = runtimeStore.localActiveRuntimeDir(settings)
       if (active === null) return ''
@@ -249,9 +251,11 @@ class Updater {
       artifact, currentNpm: currentVersion, updateAvailable,
       hasRuntime,
       legacy,
-      summary: updateAvailable
-        ? `官方预构建版 v${artifact.version} 可用${channelText}${legacy ? '（当前为旧版本）' : ''}`
-        : `官方预构建版 v${artifact.version}${channelText}（已最新）`,
+      summary: usesExistingDsh(settings)
+        ? (updateAvailable ? `可在远端手动升级至 v${artifact.version}。` : '已有 DSH 已是最新版本。')
+        : updateAvailable
+          ? `官方预构建版 v${artifact.version} 可用${channelText}${legacy ? '（当前为旧版本）' : ''}`
+          : `官方预构建版 v${artifact.version}${channelText}（已最新）`,
     }
   }
 
@@ -271,6 +275,7 @@ class Updater {
    * @returns {Promise<{ok: boolean}>}
    */
   async runPipeline(options = {}) {
+    if (usesExistingDsh(this.getSettings())) return { ok: false, error: new Error(EXTERNAL_UPDATE_HINT) }
     if (this.busy) return { ok: false, error: new Error('已有更新任务执行中') }
     this.setBusy(true)
     this.pendingWritten = false

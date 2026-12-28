@@ -15,6 +15,7 @@ const {
   componentView, DEFAULT_COMPONENTS,
 } = require('./components')
 
+const { usesExistingDsh } = require('./remote-dsh')
 const { request } = require('node:https')
 const { URL } = require('node:url')
 
@@ -126,6 +127,10 @@ class UpdateManager {
 
   /** Re-read persisted component definitions (only the built-in harness). */
   reloadComponents() {
+    const ssh = this.settings.mode === 'ssh' ? this.settings.ssh : null
+    const source = JSON.stringify([ssh?.runtimeMode, ssh?.dshPath])
+    if (this.runtimeSource !== source) this.rows.clear()
+    this.runtimeSource = source
     const update = this.settings.update
     const defs = Array.isArray(update?.components) ? update.components : DEFAULT_COMPONENTS
     const next = new Map()
@@ -164,6 +169,7 @@ class UpdateManager {
     const updating = this.busy && components.some(row => row.status === 'updating')
     return {
       busy: this.busy,
+      externalDsh: usesExistingDsh(this.settings),
       updating,
       autoCheckOnLaunch: this.settings.update?.autoCheckOnLaunch !== false,
       channel: [...this.rows.values()].map(row => row.channel).find(value => value !== undefined && value !== '') ?? '',

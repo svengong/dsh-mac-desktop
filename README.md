@@ -48,7 +48,7 @@ may also ask for confirmation. The Android client is a separate native app — s
 
 ## Highlights
 
-- **Silent resident deployment, local or SSH-remote** — connect and the harness **resident daemon (`dsh web`) is deployed and kept up to date automatically**: the shell installs the official npm artifact, starts and restarts the service, and upgrades it to the current version on every reconnect — no shell access, no manual steps. The remote needs **no system toolchain**: a portable node is bootstrapped into `~/.dsh-tools` on the remote automatically.
+- **Local and SSH connections**. SSH detects an existing official npm installation of DSH. Choose an existing installation or let Desktop manage a separate runtime per device.
 - **Multi-window, VS Code Remote style** — the first window restores and connects the current terminal; new windows open on the connection page without auto-connecting; each terminal keeps at most one bound window: connecting to an already-open terminal only switches to that window and leaves the current window untouched, while every other action stays in the current window.
 - **Update-friendly** — official prebuilt artifacts preferred; versioned runtimes with atomic switch and automatic rollback; updates survive shell quit (detached worker), resume after a crash, and can be safely cancelled when switching terminals.
 
@@ -144,7 +144,12 @@ npm install
 npm start
 ```
 
-First launch opens connection settings: pick **本地** (local) or **SSH 远程** (remote), then **保存并连接**. The first connection installs the official runtime and starts it automatically; routine upgrades go through the **更新** menu afterwards.
+Choose **本地** (local) or **SSH 远程** (remote), then **保存并连接**. SSH prompts when it detects an independent DSH installation and can remember the choice. If no runtime or shared service is available, Desktop deploys one automatically.
+
+- **使用已有环境** uses the official npm CLI on the login PATH or at a specified executable path. Desktop checks versions and leaves toolchain installation, upgrades and rollback to you. If validation fails, correct the path or switch modes.
+- **Desktop 独立管理** manages the remote runtime under `~/.dsh/runtime`. Use the **更新** menu for upgrades and rollback.
+
+Local and SSH clients sharing the same `~/.dsh` reuse its recorded, healthy web service. Changing the preference takes effect at the next service start. Restarting affects other connected clients.
 
 > Preconfigure an SSH device for a hands-off first launch on macOS:
 >

@@ -262,7 +262,7 @@ function registerDialogIpc(handlers) {
       : BrowserWindow.fromWebContents(event.sender)
     return pickDirectory(owner, dialog, { title: '选择仓库目录' })
   })
-  ipcMain.handle('dialog:test-ssh', (event, target) => handlers.testSsh(event, target))
+  ipcMain.handle('dialog:test-ssh', (event, target, dshPath) => handlers.testSsh(event, target, dshPath))
   ipcMain.handle('dialog:save', (event, rawSettings) => handlers.save(event, rawSettings))
   ipcMain.handle('dialog:close-panel', event => handlers.closePanel(event))
   ipcMain.handle('updates:get-state', event => handlers.updatesGetState(event))

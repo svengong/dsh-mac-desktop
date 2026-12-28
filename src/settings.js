@@ -72,6 +72,8 @@ const DEVICE_DEFAULTS = Object.freeze({
   local: Object.freeze({ repoDir: DEFAULT_LOCAL_REPO_DIR, repoUrl: '', dshHome: DEFAULT_DSH_HOME, port: 3080 }),
   ssh: Object.freeze({
     host: '',
+    runtimeMode: 'ask',
+    dshPath: '',
     remoteRepoUrl: '',
     remoteRepoDir: '~/deepseek-harness',
     remotePort: 3080,
@@ -143,6 +145,8 @@ function normalizeSsh(raw) {
     // `host` is a ~/.ssh/config alias or a custom `[user@]host[:port]`;
     // the pre-alias `target` key is migrated on load.
     host: text(source.host).trim() || text(source.target).trim(),
+    runtimeMode: ['existing', 'managed'].includes(source.runtimeMode) ? source.runtimeMode : 'ask',
+    dshPath: text(source.dshPath).trim(),
     remoteRepoUrl: text(source.remoteRepoUrl).trim(),
     remoteRepoDir: text(source.remoteRepoDir).trim() || DEVICE_DEFAULTS.ssh.remoteRepoDir,
     remotePort: portOf(source.remotePort, DEVICE_DEFAULTS.ssh.remotePort),

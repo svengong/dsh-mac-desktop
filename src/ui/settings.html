@@ -130,7 +130,23 @@
                 <input id="ssh-custom" class="input" type="text" placeholder="dev@10.0.0.8">
               </div>
               <p class="field-hint" id="ssh-host-detail"></p>
-              <p class="field-hint" id="ssh-test-result"></p>
+              <div class="field">
+                <label class="field-label" for="ssh-runtime">运行环境</label>
+                <div class="picker">
+                  <select id="ssh-runtime" class="select">
+                    <option value="ask">自动检测，发现已有 DSH 时询问</option>
+                    <option value="existing">使用已有环境</option>
+                    <option value="managed">Desktop 独立管理</option>
+                  </select>
+                  <button type="button" class="button" id="detect-dsh">重新检测</button>
+                </div>
+                <p class="field-hint" id="ssh-runtime-hint"></p>
+              </div>
+              <div class="field" id="ssh-dsh-row">
+                <label class="field-label" for="ssh-dsh-path">远端 DSH 可执行文件 <small>（可选，留空使用登录环境的 PATH）</small></label>
+                <input id="ssh-dsh-path" class="input" type="text" placeholder="~/.local/bin/dsh" spellcheck="false">
+              </div>
+              <p class="field-hint" id="ssh-test-result" role="status"></p>
               <div class="row-grid">
                 <div class="field"><label class="field-label" for="ssh-url">远程仓库地址 <small>（可选）</small></label><input id="ssh-url" class="input" type="text" placeholder="https://github.com/deepseek-ai/deepseek-harness.git"></div>
                 <div class="field"><label class="field-label" for="ssh-dir">远程仓库目录</label><input id="ssh-dir" class="input" type="text" value="~/deepseek-harness"></div>
@@ -411,7 +427,25 @@ document.querySelectorAll('#mode-switch button').forEach(button => {
   })
 })
 function selectedSshHost() { return $('ssh-host').value === '__custom__' ? $('ssh-custom').value.trim() : $('ssh-host').value }
+function refreshRuntime() {
+  const mode = $('ssh-runtime').value
+  $('ssh-dsh-row').hidden = mode === 'managed'
+  $('detect-dsh').hidden = mode === 'managed'
+  $('ssh-test-result').textContent = ''
+  $('ssh-runtime-hint').textContent = {
+    ask: '检测到独立安装的 DSH 后由你选择。未安装时自动部署。',
+    existing: '直接使用远端 npm 安装的 DSH，版本由你维护。若无法使用，将提示你重新选择。',
+    managed: 'Desktop 独立安装、升级和回滚 DSH，保留原有安装。',
+  }[mode] + ' 已运行的共享服务会保留，新选择在下次启动服务时生效。'
+}
+$('ssh-runtime').addEventListener('change', refreshRuntime)
+$('ssh-dsh-path').addEventListener('input', refreshRuntime)
 function refreshSshHost() {
+  const host = selectedSshHost()
+  const ssh = Object.values(savedSettings?.devices || {}).find(device => device.mode === 'ssh' && device.ssh.host === host)?.ssh
+  $('ssh-runtime').value = ssh?.runtimeMode || 'ask'
+  $('ssh-dsh-path').value = ssh?.dshPath || ''
+  refreshRuntime()
   const custom = $('ssh-host').value === '__custom__'
   $('ssh-custom-row').hidden = !custom
   const entry = sshHostEntries.find(item => item.alias === $('ssh-host').value)
@@ -420,16 +454,20 @@ function refreshSshHost() {
 $('pick-local').addEventListener('click', async () => { const dir = await api.pickDirectory(); if (dir) $('local-repo').value = dir })
 $('ssh-host').addEventListener('change', refreshSshHost)
 $('ssh-custom').addEventListener('input', refreshSshHost)
-$('test-ssh').addEventListener('click', async () => {
+$('test-ssh').addEventListener('click', () => testRemote(false))
+$('detect-dsh').addEventListener('click', () => testRemote(true))
+async function testRemote(detect) {
   const result = $('ssh-test-result')
   const target = selectedSshHost()
   result.className = 'field-hint'
   if (target === '') { result.textContent = '请先选择 SSH 主机'; result.style.color = 'var(--ds-danger)'; return }
   result.textContent = '测试中…'; result.style.color = 'var(--ds-text-muted)'
-  const outcome = await api.testSsh(target)
-  result.textContent = outcome.ok ? '连接成功' : `失败：${outcome.message}`
+  const path = $('ssh-dsh-path').value.trim()
+  const outcome = await api.testSsh(target, detect ? path : undefined)
+  if (target !== selectedSshHost() || path !== $('ssh-dsh-path').value.trim()) return
+  result.textContent = outcome.ok ? (outcome.message || '连接成功') : `失败：${outcome.message}`
   result.style.color = outcome.ok ? 'var(--ds-success)' : 'var(--ds-danger)'
-})
+}
 
 // ── settings runtime ────────────────────────────────────────────────────────
 
@@ -489,7 +527,7 @@ function renderUpdates() {
         const button = document.createElement('button'); button.className = 'button danger'; button.type = 'button'
         button.textContent = cancelClickPending ? '正在取消…' : '取消更新'; button.disabled = cancelClickPending
         button.addEventListener('click', requestCancelUpdate); actions.appendChild(button)
-      } else if (row.updateAvailable) {
+      } else if (row.updateAvailable && !updateState.externalDsh) {
         const button = document.createElement('button'); button.className = 'button primary'; button.type = 'button'
         button.textContent = '更新并重启'; button.disabled = busy
         button.addEventListener('click', () => api.updates.action('update-one', { id: row.id })); actions.appendChild(button)
@@ -515,7 +553,9 @@ function renderUpdates() {
     const last = updateState.lastCheckAt
       ? new Date(updateState.lastCheckAt).toLocaleString('zh-CN', { hour12: false })
       : '尚未检查'
-    $('updates-lead').textContent = `检查与更新当前设备的 Harness。上次检查：${last}`
+    $('updates-lead').textContent = updateState.externalDsh
+      ? `使用已有 DSH，升级和回滚请在远端进行。上次检查：${last}`
+      : `检查与更新当前设备的 Harness。上次检查：${last}`
   }
   const updating = updateState.updating === true
   // Once the update settles (success/failure/cancel) the one-shot cancel
@@ -525,7 +565,7 @@ function renderUpdates() {
   // button is never disabled mid-update so cancel always stays clickable.
   $('check-all').disabled = updateState.busy
   $('update-all').disabled = !updating && (updateState.busy || count === 0)
-  $('update-all').hidden = updating
+  $('update-all').hidden = updating || updateState.externalDsh === true
   $('cancel-update').hidden = !updating
   // The cancel button is reused across update runs: reset its one-shot
   // click state so a new update always starts with a clickable 「取消更新」.
@@ -682,7 +722,7 @@ async function saveSettings() {
     // fallback). Preserve previously persisted values for compatibility, but
     // never ask the user to fill them in.
     local: { repoDir: $('local-repo').value.trim(), repoUrl: $('local-url').value.trim(), dshHome: $('local-home').value.trim(), port: savedSettings?.local?.port ?? 3080 },
-    ssh: { host: selectedSshHost(), remoteRepoUrl: $('ssh-url').value.trim(), remoteRepoDir: $('ssh-dir').value.trim(), remotePort: savedSettings?.ssh?.remotePort ?? 3080, localPort: savedSettings?.ssh?.localPort ?? 3080 },
+    ssh: { host: selectedSshHost(), runtimeMode: $('ssh-runtime').value, dshPath: $('ssh-dsh-path').value.trim(), remoteRepoUrl: $('ssh-url').value.trim(), remoteRepoDir: $('ssh-dir').value.trim(), remotePort: savedSettings?.ssh?.remotePort ?? 3080, localPort: savedSettings?.ssh?.localPort ?? 3080 },
   }
   if (mode === 'local' && raw.local.repoDir === '') { status('请填写仓库目录（默认：产品目录下的 deepseek-harness/）。', false); return }
   if (mode === 'ssh' && raw.ssh.host === '') { status('请选择 SSH 主机，或填写自定义地址。', false); return }

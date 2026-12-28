@@ -92,8 +92,8 @@ function buildMenu({ actions, getStatus, getSettings, isBusy, getUpdateSummary, 
         { label: '检查更新…', enabled: !isBusy(), click: () => actions.checkUpdates() },
         typeof isUpdating === 'function' && isUpdating()
           ? { label: '取消更新', click: () => actions.cancelUpdate() }
-          : { label: '更新 Harness…', enabled: !isBusy(), click: () => actions.updateAndRestart() },
-        { label: '回滚 Harness…', enabled: !isBusy(), click: () => actions.rollbackHarness() },
+          : { label: '更新 Harness…', enabled: !isBusy() && !summary.externalDsh, click: () => actions.updateAndRestart() },
+        { label: '回滚 Harness…', enabled: !isBusy() && !summary.externalDsh, click: () => actions.rollbackHarness() },
         { type: 'separator' },
         { label: '打开服务日志…', click: () => actions.openLogs() },
       ],

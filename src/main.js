@@ -35,6 +35,7 @@ const { terminalLabel } = require('./labels')
 const { resolveTools } = require('./tools')
 const { runCommand, killActiveChildren, cancelOwnedChildren, spawnDetached } = require('./runner')
 const { sshCommandArgs, parseTarget, listSshHosts, isSshConfigAlias } = require('./ssh')
+const { probeRemoteDsh, usesExistingDsh, validPath, EXTERNAL_UPDATE_HINT } = require('./remote-dsh')
 const { ConnectionManager } = require('./connection')
 const runtimeStore = require('./runtime-store')
 const { Updater } = require('./update')
@@ -390,11 +391,19 @@ function sessionFor(deviceKey) {
     // cancelSessionTask to wait for lock release after the process is killed.
     taskPromise: null,
     connectionTaskPromise: null,
+    initializing: null,
+    runtimeChoice: null,
   }
   // `key` mutates when the ssh alias is merged into its machine identity after
   // connect, so every consumer reads the CURRENT key instead of the captured
   // construction-time one.
-  const getSettings = () => settingsViewFor(session.key)
+  const getSettings = () => {
+    const view = settingsViewFor(session.key)
+    if (view.mode === 'ssh' && session.runtimeChoice) {
+      view.ssh = { ...view.ssh, ...session.runtimeChoice }
+    }
+    return view
+  }
   // The owner token is STABLE for the lifetime of a session. `key` may be
   // re-homed after machine-id merge, but children spawned before the merge
   // must still be cancellable under the token they were registered with.
@@ -933,7 +942,7 @@ function saveUpdateForSession(session, patch) {
     update: { ...device.update, ...patch },
   }
   persistDevice(session.key, nextDevice)
-  const view = settingsViewFor(session.key)
+  const view = session.connection.getSettings()
   session.updateManager.settings = view
   session.updateManager.reloadComponents()
   broadcastSession(session)
@@ -993,6 +1002,9 @@ function saveConnection(workspace, candidate, machineId) {
   const targetSession = sessions.get(deviceKey) ?? null
   const existingDevice = settingsDocument.devices[deviceKey]
   const targetUnchanged = existingDevice !== undefined && sameDeviceConfig(existingDevice, candidate)
+  if (targetSession?.initializing && !targetUnchanged) {
+    return { ok: false, error: '正在检查运行环境，请稍后重试。' }
+  }
   const targetBusy = targetSession !== null && isSessionBusy(targetSession)
   const previous = workspace.session
   const switchingAway = previous !== null && deviceKey !== workspace.deviceKey
@@ -1049,7 +1061,7 @@ function saveConnection(workspace, candidate, machineId) {
 
 /** Reload one session's settings state and every settings panel after a save. */
 function refreshSessionSettings(session, deviceKey) {
-  const view = settingsViewFor(deviceKey)
+  const view = session.connection.getSettings()
   session.updateManager.settings = view
   session.updateManager.reloadComponents()
   broadcastSession(session)
@@ -1763,7 +1775,7 @@ function mergeAliasIntoMachine(aliasKey, machineId) {
   // refreshes the update rows after the alias's session is re-homed.
   const targetSession = sessions.get(targetKey)
   if (targetSession !== undefined && targetSession.updateManager !== null) {
-    targetSession.updateManager.settings = settingsViewFor(targetKey)
+    targetSession.updateManager.settings = targetSession.connection.getSettings()
     targetSession.updateManager.reloadComponents()
   }
   return true
@@ -1855,7 +1867,8 @@ function openWorkspaceWindow(workspace) {
     return
   }
   workspace.pendingOpen = true
-  connectSession(session)
+  if (session.connection.getSettings().mode === 'ssh') startWithSettings(workspace)
+  else connectSession(session)
 }
 
 /** The device the first/recovered window should bind to on launch. */
@@ -2159,6 +2172,7 @@ function activeUpdateSummary() {
   const snapshot = session.updateManager.snapshot()
   return {
     availableCount: snapshot.available.length,
+    externalDsh: snapshot.externalDsh,
     updating: snapshot.updating === true || session.workerPollTimer !== null,
     cancelling: session.cancelRequested === true,
     channel: snapshot.channel ?? '',
@@ -2406,6 +2420,9 @@ function validateSettings(next) {
     }
     return null
   }
+  if (next.ssh.runtimeMode !== 'managed' && next.ssh.dshPath && !validPath(next.ssh.dshPath)) {
+    return 'DSH 路径请填写绝对路径或以 ~/ 开头的路径。'
+  }
   if (next.ssh.host === '') return '请选择 SSH 主机'
   if (!isSshConfigAlias(next.ssh.host) && parseTarget(next.ssh.host) === null) {
     return `SSH 主机无效（应为 ~/.ssh/config 别名或 user@host[:port]）：${next.ssh.host}`
@@ -2422,16 +2439,86 @@ function sameDeviceConfig(a, b) {
       && a.local.dshHome === b.local.dshHome
   }
   return a.ssh.host === b.ssh.host
+    && a.ssh.runtimeMode === b.ssh.runtimeMode
+    && a.ssh.dshPath === b.ssh.dshPath
     && a.ssh.remoteRepoUrl === b.ssh.remoteRepoUrl
     && a.ssh.remoteRepoDir === b.ssh.remoteRepoDir
     && a.ssh.remotePort === b.ssh.remotePort
     && a.ssh.localPort === b.ssh.localPort
 }
 
-/** Run initialization when needed, tracked so a window switch can cancel it. */
+// Resolve the SSH preference before any installer or service launch. A new
+// alias can already have a preference under the same machine identity.
+async function chooseSshRuntime(workspace, session, alive) {
+  const connection = session.connection
+  const view = settingsViewFor(session.key)
+  session.runtimeChoice = null
+  session.updateManager.settings = view
+  const ssh = view.ssh
+  if (ssh.runtimeMode !== 'ask') return true
+  let choice
+  let remember = true
+  if (session.key.startsWith('ssh:') && !ssh.dshPath) {
+    const id = await connection.readRemoteMachineId(ssh.host)
+    if (!alive()) return false
+    const saved = id && settingsDocument.devices[`machine:${id}`]?.ssh
+    if (saved && saved.runtimeMode !== 'ask') {
+      choice = { runtimeMode: saved.runtimeMode, dshPath: saved.dshPath }
+    }
+  }
+  if (!choice) {
+    const info = await probeRemoteDsh(view, (...args) => connection.remoteRun(...args))
+    if (!alive()) return false
+    if (!info) {
+      if (ssh.dshPath) throw new Error('指定路径没有独立安装的 DSH，请检查路径或选择 Desktop 独立管理。')
+      connection.log('未检测到独立安装的 DSH，继续检查托管环境。')
+      return true
+    }
+    const answer = await dialog.showMessageBox(workspace.window, {
+      type: 'question',
+      title: '选择运行环境',
+      message: `${ssh.host} 已安装 DSH ${info.version}`,
+      detail: `${info.bin}  ·  Node.js ${info.nodeVersion}\n\n使用已有环境可跳过安装，版本由你维护。Desktop 独立管理会保留原有安装，另行管理更新和回滚。\n\n已运行的共享 Web 服务会继续运行。选择将在下次启动服务时生效。`,
+      buttons: ['使用已有环境', 'Desktop 独立管理', '取消'],
+      defaultId: 0, cancelId: 2, checkboxLabel: '记住此设备的选择', checkboxChecked: true,
+    })
+    if (!alive()) return false
+    if (answer.response !== 0 && answer.response !== 1) {
+      workspace.pendingOpen = false
+      setProgress(workspace, null)
+      setWorkspaceView(workspace, 'connection')
+      return false
+    }
+    choice = { runtimeMode: answer.response === 0 ? 'existing' : 'managed', dshPath: ssh.dshPath || info.bin }
+    remember = answer.checkboxChecked
+  }
+  if (remember) {
+    const device = settingsDocument.devices[session.key]
+    persistDevice(session.key, { ...device, ssh: { ...device.ssh, ...choice } })
+    for (const attached of session.windows) attached.setupDialog.reload()
+  } else {
+    session.runtimeChoice = choice
+  }
+  session.updateManager.settings = connection.getSettings()
+  session.updateManager.reloadComponents()
+  broadcastSession(session)
+  return true
+}
+
+/** Concurrent opens of a terminal share detection and the native chooser. */
 function startWithSettings(workspace) {
-  if (workspace.session === null) return Promise.resolve()
-  return trackSessionTask(workspace.session, startWithSettingsInner(workspace))
+  const session = workspace.session
+  if (!session) return Promise.resolve()
+  if (session.key === 'local') return trackSessionTask(session, startWithSettingsInner(workspace))
+  if (session.initializing) return session.initializing
+  if (session.connecting) return session.connectionTaskPromise
+  session.connection.stopped = false
+  setProgress(workspace, null)
+  const task = startWithSettingsInner(workspace).finally(() => {
+    if (session.initializing === task) session.initializing = null
+  })
+  session.initializing = task
+  return trackSessionTask(session, task)
 }
 
 /** Run the initialization build when needed, then connect one workspace. */
@@ -2453,12 +2540,33 @@ async function startWithSettingsInner(workspace) {
   // These lines turn "stuck on 检查运行环境" into an answer.
   session.connection.log('[1/4] 读取设置…')
   try {
+    if (settingsViewFor(session.key).mode === 'ssh') {
+      if (!await chooseSshRuntime(workspace, session, alive) || !alive()) return
+    }
     built = await session.connection.isBuilt()
-    session.connection.log(`[2/4] 环境检查完成：${built ? '已构建' : '未构建'}`)
+    if (!alive()) return
+    const view = session.connection.getSettings()
+    if (!built && view.mode === 'ssh') {
+      const state = await session.connection.readRemoteState(view)
+      if (state && alive() && await session.connection.remoteProbePort(view, state.port)) {
+        built = true
+        session.connection.log('检测到正在运行的共享 DSH Web 服务，跳过安装。')
+      }
+    }
+    const existing = usesExistingDsh(view)
+    session.connection.log(`[2/4] ${existing ? '使用已有 DSH，跳过安装' : built ? '运行环境已就绪' : '未找到运行时，准备安装'}`)
   } catch (error) {
-    // The build check needs connectivity (ssh test for remote mode). When it
-    // cannot even reach the host, connect() surfaces the real failure with a
-    // proper dialog instead of a pointless build pipeline.
+    if (settingsViewFor(session.key).mode === 'ssh') {
+      if (!alive()) return
+      workspace.pendingOpen = false
+      session.connection.log(`运行环境检查失败：${error.message}`)
+      setProgress(workspace, {
+        tone: 'error', title: '无法确认远端运行环境', status: error.message,
+        actions: [{ label: '重新检测', name: 'retry-connect', primary: true }, { label: '连接设置', name: 'open-connection' }],
+      })
+      return
+    }
+    // The local connection path can surface the underlying startup failure.
     session.connection.log(`构建检查失败：${error.message}`)
     if (!alive()) return
     workspace.pendingOpen = true
@@ -2534,6 +2642,7 @@ async function startWithSettingsInner(workspace) {
 
 function runInit(workspace) {
   if (workspace.session === null) return Promise.resolve()
+  if (settingsViewFor(workspace.session.key).mode === 'ssh') return startWithSettings(workspace)
   return trackSessionTask(workspace.session, runInitInner(workspace))
 }
 
@@ -2603,6 +2712,7 @@ function busyTaskMessage(session) {
 }
 
 function canStartBusyTask(session) {
+  if (session?.initializing) return false
   const message = busyTaskMessage(session)
   if (message === '') return true
   dialog.showErrorBox('任务执行中', message)
@@ -2673,7 +2783,8 @@ const actions = {
     if (!canStartBusyTask(target.session)) return target
     target.session.autoReconnectAttempts = 0
     target.pendingOpen = true
-    connectSession(target.session)
+    if (target.session.connection.getSettings().mode === 'ssh') startWithSettings(target)
+    else connectSession(target.session)
   },
 
   async resetBackend(workspace) {
@@ -2685,6 +2796,8 @@ const actions = {
     }
     if (!canStartBusyTask(target.session)) return target
     try {
+      const settings = target.session.connection.getSettings()
+      if (usesExistingDsh(settings)) await target.session.connection.existingDsh(settings)
       await target.session.connection.resetService()
       target.pendingOpen = true
       target.session.autoReconnectAttempts = 0
@@ -2701,6 +2814,10 @@ const actions = {
     if (target.session === null) {
       setWorkspaceView(target, 'connection')
       presentWindow(target.window)
+      return target
+    }
+    if (usesExistingDsh(target.session.connection.getSettings())) {
+      dialog.showErrorBox('DSH 由你管理', EXTERNAL_UPDATE_HINT)
       return target
     }
     if (!canStartBusyTask(target.session)) return target
@@ -2753,6 +2870,10 @@ const actions = {
       presentWindow(target.window)
       return target
     }
+    if (usesExistingDsh(target.session.connection.getSettings())) {
+      dialog.showErrorBox('DSH 由你管理', EXTERNAL_UPDATE_HINT)
+      return target
+    }
     if (!canStartBusyTask(target.session)) return target
     const session = target.session
     routeSessionLine(session, '\n==> 更新 Harness')
@@ -2770,6 +2891,10 @@ const actions = {
     if (target.session === null) {
       setWorkspaceView(target, 'connection')
       presentWindow(target.window)
+      return target
+    }
+    if (usesExistingDsh(target.session.connection.getSettings())) {
+      dialog.showErrorBox('DSH 由你管理', EXTERNAL_UPDATE_HINT)
       return target
     }
     if (!canStartBusyTask(target.session)) return target
@@ -3028,9 +3153,22 @@ function registerIpc() {
       }
     },
 
-    async testSsh(event, target) {
+    async testSsh(event, target, dshPath) {
       const workspace = workspaceForEvent(event) ?? withWorkspace(null)
-      const tools = resolveTools(settingsViewFor(workspace.deviceKey))
+      const view = settingsViewFor(workspace.deviceKey)
+      if (typeof dshPath === 'string') {
+        const settings = normalizeSettings({ mode: 'ssh', ssh: { host: target, dshPath }, toolPaths: view.toolPaths })
+        const error = validateSettings(settings)
+        if (error) return { ok: false, message: error }
+        const probe = new ConnectionManager({ getSettings: () => settings })
+        try {
+          const info = await probe.existingDsh(settings)
+          return { ok: true, message: `DSH ${info.version} · Node.js ${info.nodeVersion} · ${info.bin}` }
+        } catch (error) {
+          return { ok: false, message: error.message }
+        }
+      }
+      const tools = resolveTools(view)
       const result = await runCommand({
         cmd: tools.ssh,
         args: sshCommandArgs(target, 'echo dsh-ok'),
@@ -3121,6 +3259,10 @@ function registerIpc() {
         } else {
           return { ok: false, error: '请先连接终端' }
         }
+      }
+      if (session?.initializing && taskNames.includes(name)) return { ok: false, error: '正在检查运行环境。' }
+      if (session && ['update-one', 'update-all'].includes(name) && usesExistingDsh(session.connection.getSettings())) {
+        return { ok: false, error: EXTERNAL_UPDATE_HINT }
       }
       // `cancel-update` deliberately bypasses the busy gate: it is the
       // action that ENDS busyness. Every other task action is gated so two
@@ -3325,7 +3467,8 @@ function registerIpc() {
         if (retrySession !== null && retrySession.connectionTaskPromise === null) {
           workspace.pendingOpen = true
           setWorkspaceView(workspace, 'harness')
-          connectSession(retrySession)
+          if (retrySession.connection.getSettings().mode === 'ssh') startWithSettings(workspace)
+          else connectSession(retrySession)
         }
         break
       }

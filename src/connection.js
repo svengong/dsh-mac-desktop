@@ -34,6 +34,7 @@ const {
 const { resolveTools } = require('./tools')
 const { DEFAULT_NODE_RANGE, normalizeNodeRange } = require('./node-engine')
 const { prepareLocalNode } = require('./node-bootstrap')
+const { requireRemoteDsh, usesExistingDsh } = require('./remote-dsh')
 const { prepareRemoteNode, readRemoteNodeEngine } = require('./remote-node')
 const { findFreePort, releasePort, reservePort, tcpProbe } = require('./ports')
 const { runtimeLayout, runtimeNodeEngine } = require('./runtime-layout')
@@ -535,13 +536,13 @@ class ConnectionManager extends EventEmitter {
     this.releaseReservedLocalPort()
   }
 
-  /**
-   * Version of the runtime that is currently active (the `current` symlink),
-   * or 'unknown' when no runtime is installed yet. State reuse and service
-   * restarts must use this — there is no source checkout anymore, so the
-   * active artifact's package version is the only identity.
-   */
+  existingDsh(settings) {
+    return requireRemoteDsh(settings, (...args) => this.remoteRun(...args))
+  }
+
+  /** Distinguish the selected CLI from a managed runtime of the same version. */
   async serviceVersion(settings) {
+    if (usesExistingDsh(settings)) return 'external-' + (await this.existingDsh(settings)).version
     if (settings.mode === 'local') {
       const manifest = runtimeStore.readLocalRootManifest(settings)
       if (manifest.current !== null && runtimeStore.localActiveRuntimeDir(settings) !== null) {
@@ -726,7 +727,7 @@ class ConnectionManager extends EventEmitter {
     return shell
   }
 
-  /** Whether the repo the settings point at is built (`apps/cli/lib/bin.js` exists). */
+  /** Whether the selected runtime is ready. Invalid external installs must never trigger installation. */
   async isBuilt() {
     const settings = this.getSettings()
     if (settings.mode === 'local') {
@@ -740,6 +741,16 @@ class ConnectionManager extends EventEmitter {
         }
       }
       return false
+    }
+    if (usesExistingDsh(settings)) {
+      await this.existingDsh(settings)
+      return true
+    }
+    if (settings.ssh.runtimeMode === 'managed') {
+      const result = await this.remoteRun(settings.ssh.host,
+        'if test -f "$HOME"/.dsh/runtime/current/node_modules/@deepseek-ai/dsh/lib/bin.js; then echo yes; else echo no; fi')
+      if (result.code !== 0) throw new Error('无法检查远端托管环境。')
+      return result.lines.includes('yes')
     }
     const dir = await this.remoteServiceDir(settings)
     // A runtime dir may be repo-layout (apps/cli/lib/bin.js) or npm-layout
@@ -1495,7 +1506,8 @@ class ConnectionManager extends EventEmitter {
     // No source checkout is required anymore: the remote runtime is installed
     // from the official npm artifact, so connecting never clones or validates
     // a remote git repo — it just resolves the active runtime and serves it.
-    const version = await this.serviceVersion(settings)
+    const external = usesExistingDsh(settings) ? await this.existingDsh(settings) : null
+    const version = external ? 'external-' + external.version : await this.serviceVersion(settings)
     const state = await this.readRemoteState(settings)
     // Re-derived by whichever branch below adopts a service; a token minted
     // for a remote service that has since died must never reach a window.
@@ -1571,7 +1583,9 @@ class ConnectionManager extends EventEmitter {
           } else {
             this.log(`复用远端 dsh web（端口 ${fresh.port}，版本 ${fresh.version.slice(0, 8)}）`)
           }
-          if (!sameVersion) {
+          if (fresh.version.startsWith('external-') !== usesExistingDsh(settings)) {
+            this.log('当前共享服务来自另一套环境，本次保留连接。下次启动将使用所选环境，如需立即切换请使用「重置后端服务」。')
+          } else if (!sameVersion) {
             this.log(`提示：该服务版本 ${fresh.version} 与本机运行时 ${version} 不一致，直接复用、不重启。`)
           }
           // Sweep strays BEFORE declaring ready. This is the only path that
@@ -1647,7 +1661,7 @@ class ConnectionManager extends EventEmitter {
     // the recorded pid and port, which is exactly what a self-restart
     // invalidates.
     if ((await this.reapRemoteHosts(settings, fresh ?? state)) > 0) await sleep(2000)
-    const remotePort = await this.launchRemoteService(settings, 0, version)
+    const remotePort = await this.launchRemoteService(settings, 0, version, external)
 
     this.remotePort = remotePort
     await this.startTunnelOnFreePort(settings, remotePort)
@@ -2085,10 +2099,12 @@ class ConnectionManager extends EventEmitter {
       settings,
       (host, inner, options) => this.remoteRun(host, inner, options),
     )
+    if (!active && settings.ssh.runtimeMode === 'managed') throw new Error('未找到托管环境，请重新连接以安装。')
     return active ?? remotePath(settings.ssh.remoteRepoDir)
   }
 
   async startRemoteService(settings, remotePort, version) {
+    if (usesExistingDsh(settings)) return this.launchRemoteService(settings, remotePort ?? 0, version)
     const dir = await this.remoteServiceDir(settings)
     const check = await this.remoteRun(
       settings.ssh.host,
@@ -2108,12 +2124,24 @@ class ConnectionManager extends EventEmitter {
    * `dsh web: http://127.0.0.1:<port>` line, and record pid/port/version in
    * ~/.dsh/desktop-web.state.json so a later shell can adopt or upgrade it.
    */
-  async launchRemoteService(settings, remotePort = 0, version = 'unknown') {
-    const dir = await this.remoteServiceDir(settings)
-    const remoteRun = (host, inner, options) => this.remoteRun(host, inner, options)
-    const nodeRange = normalizeNodeRange(await readRemoteNodeEngine(settings, remoteRun, dir)) || DEFAULT_NODE_RANGE
-    const artifactVersion = version.startsWith('npm') ? version.slice(3) : ''
-    await prepareRemoteNode(settings, remoteRun, { nodeRange, artifactVersion, onLine: line => this.log(line) })
+  async launchRemoteService(settings, remotePort = 0, version = 'unknown', external = null) {
+    let prefix = ''
+    let launch
+    if (usesExistingDsh(settings)) {
+      const dsh = external ?? await this.existingDsh(settings)
+      version = 'external-' + dsh.version
+      this.log(`使用已有 DSH ${dsh.version}（${dsh.bin}，Node.js ${dsh.nodeVersion}）`)
+      // Use the verified paths, keeping the same login PATH as the probe.
+      launch = `exec ${shellQuote(dsh.node)} ${shellQuote(dsh.entry)}`
+    } else {
+      const dir = await this.remoteServiceDir(settings)
+      const remoteRun = (host, inner, options) => this.remoteRun(host, inner, options)
+      const nodeRange = normalizeNodeRange(await readRemoteNodeEngine(settings, remoteRun, dir)) || DEFAULT_NODE_RANGE
+      const artifactVersion = version.startsWith('npm') ? version.slice(3) : ''
+      await prepareRemoteNode(settings, remoteRun, { nodeRange, artifactVersion, onLine: line => this.log(line) })
+      prefix = remoteToolchainPrefix()
+      launch = `cd ${dir} || exit 1; BIN=apps/cli/lib/bin.js; [ -f "$BIN" ] || BIN=node_modules/@deepseek-ai/dsh/lib/bin.js; exec node "$BIN"`
+    }
     const logFile = runtimeStore.REMOTE_LOG_FILE
     const pidFile = runtimeStore.REMOTE_PID_FILE
     const portFile = runtimeStore.REMOTE_PORT_FILE
@@ -2135,11 +2163,11 @@ class ConnectionManager extends EventEmitter {
     // record the setsid wrapper's pid — on most Linux setups that wrapper
     // exits immediately, making the wait loop below misjudge the service as
     // dead and leaving the written state pointing at a dead pid.
-    const runNode = `cd ${dir} && BIN=apps/cli/lib/bin.js; [ -f "$BIN" ] || BIN=node_modules/@deepseek-ai/dsh/lib/bin.js; echo $$ > ${pidFile}; exec node "$BIN" web --port ${remotePort} > ${portFile} 2>> ${logFile} < /dev/null`
+    const runNode = `echo $$ > ${pidFile}; ${launch} web --port ${remotePort} > ${portFile} 2>> ${logFile} < /dev/null`
     const startCommand = `if command -v setsid >/dev/null 2>&1; then setsid sh -c ${shellQuote(runNode)} </dev/null >/dev/null 2>&1 & else nohup sh -c ${shellQuote(runNode)} >/dev/null 2>&1 </dev/null & fi`
     const start = await this.remoteRun(
       settings.ssh.host,
-      `${remoteToolchainPrefix()} mkdir -p "$HOME"/.dsh; rm -f ${portFile} ${pidFile}; ${startCommand}`,
+      `${prefix} mkdir -p "$HOME"/.dsh; rm -f ${portFile} ${pidFile}; ${startCommand}`,
       { timeoutMs: 20_000 },
     )
     if (start.code !== 0) throw new Error(`远程服务启动失败：${start.lines.join('\n')}`)
@@ -2179,6 +2207,7 @@ class ConnectionManager extends EventEmitter {
   }
 
   async restartRemoteService(settings) {
+    const version = await this.serviceVersion(settings)
     const pidFile = runtimeStore.REMOTE_PID_FILE
     this.log('停止远程服务…')
     // The state-recorded pid is authoritative for this device (it survives
@@ -2202,7 +2231,6 @@ class ConnectionManager extends EventEmitter {
     // sweeping the deck is correct here — unlike the connect paths, which
     // never restart a host they merely found being served.
     if ((await this.reapRemoteHosts(settings, state)) > 0) await sleep(2000)
-    const version = await this.serviceVersion(settings)
     return this.launchRemoteService(settings, 0, version)
   }
 }
